@@ -7,5 +7,6 @@ data/
 SpeechCommands/
 *.ipynb
 .ipynb_checkpoints
-artifacts/
+metrics/
 *.tar.gz
+*.docx

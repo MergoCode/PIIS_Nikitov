@@ -7,3 +7,6 @@ SpeechCommands/
 __pycache__/
 *.pyc
 uvicorn.log
+artifacts/
+metrics/
+*.docx

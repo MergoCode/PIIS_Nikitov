@@ -1,10 +1,11 @@
-# Лабораторна робота №2: Контейнеризація та розгортання ML-моделі з Docker
+# Лабораторна робота №3: Автоматизація збірки та розгортання ML-сервісу (CI/CD у GitHub Actions)
 
-**Тема:** Контейнеризація та розгортання ML-моделі з Docker (MLOps: від навчання до production-ready сервісу).  
-**Мета:** 
-1. Розібратися, як влаштована контейнеризація: образ, шар, контейнер, оптимізація розміру.
-2. Упакувати інференс-сервіс (аудіокласифікатор голосових команд Speech Commands на PyTorch) у легкий та безпечний Docker-образ за допомогою багатоступеневої збірки (multi-stage build).
-3. Налаштувати автоматизований CI-пайплайн (GitHub Actions), виміряти накладні витрати контейнеризації (latency, RAM, час старту).
+**Тема:** Автоматизація збірки та розгортання ML-сервісу: CI/CD-пайплайн у GitHub Actions (навчання в Docker, артефакти, перевірка моделі, публікація образу).  
+**Мета:**
+1. Побудувати багатоетапний CI/CD-пайплайн (`lint` → `train` → `verify` → `build-push`) у GitHub Actions.
+2. Винести навчання моделі в окремий контейнер (`target: trainer`) зі збереженням артефактів (`model.pt`, `labels.json`, `metrics.json`, `train.log`) через volume.
+3. Автоматизувати перевірку моделі на еталонних аудіозразках (`samples/expected.json`), контроль якості (`MIN_ACCURACY`), вимірювання затримок (`latency`) та формування звіту у `Job Summary`.
+4. Налаштувати тригери (`pull_request`, `push`, `workflow_dispatch`), публікацію образу в GitHub Container Registry (`ghcr.io`), захист гілки `main` та безпечну роботу з правами `GITHUB_TOKEN`.
 
 ---
 
@@ -14,164 +15,91 @@
 ProjectIntegration/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml               # CI-пайплайн (Lint, Build, Run, Smoke test, Quality gate)
-├── artifacts/                   # Згенеровані артефакти моделі
-│   ├── model.pt                 # Ваги моделі (AudioCNN)
-│   ├── labels.json              # Список класів ["yes", "no", "up", "down"]
-│   └── metrics.json             # Метрики якості (accuracy, loss, розмір, версія)
-├── data/                        # Датасет SpeechCommands (ігнорується Docker)
-├── samples/                     # Зразки .wav для перевірки працездатності та бенчмаркінгу
+│       └── ml-pipeline.yml    # Багатоетапний CI/CD-пайплайн (lint → train → verify → build-push)
+├── artifacts/                 # Локальний/CI каталог артефактів моделі (ігнорується Git, входить у runtime context)
+├── metrics/                   # Локальний/CI каталог метрик верифікації (ігнорується Git і Docker)
+├── samples/                   # Стабільні еталонні аудіозразки поза навчальною вибіркою
 │   ├── yes.wav
 │   ├── no.wav
 │   ├── up.wav
-│   └── down.wav
+│   ├── down.wav
+│   └── expected.json          # Очікувані класи для еталонних зразків
 ├── scripts/
-│   └── benchmark.py             # Скрипт бенчмаркінгу (mean, p50, p95 для server та client e2e)
+│   ├── benchmark.py           # Вимірювання latency (mean, p50, p95) → JSON
+│   ├── verify_model.py        # Перевірка /predict на еталонних зразках → JSON + код завершення
+│   └── make_report.py         # Генерація зведеного звіту summary.json та report.md
 ├── src/
-│   ├── data.py                  # Обробка аудіо, Mel-спектрограми, завантаження датасету
-│   ├── model.py                 # Архітектура нейромережі AudioCNN
-│   ├── train.py                 # Скрипт навчання та генерації артефактів
-│   ├── evaluate.py              # Оцінка точності (Accuracy) на тестовому наборі
-│   └── api.py                   # REST API на базі FastAPI (/health, /model-info, /predict)
-├── .dockerignore                # Виключення зайвих файлів із контексту збірки
-├── Dockerfile                   # Оптимізований багатоступеневий образ (Multi-stage build)
-├── Dockerfile.single            # Одноступеневий образ для порівняння розмірів
-├── pyproject.toml               # Конфігурація лінтера ruff
-├── requirements-api.txt         # Залежності, необхідні виключно для інференсу
-├── requirements-train.txt       # Залежності для етапу навчання моделі
+│   ├── data.py                # Обробка аудіо, Mel-спектрограми, SpeechCommands
+│   ├── model.py               # Архітектура AudioCNN
+│   ├── train.py               # Навчання та збереження артефактів
+│   ├── evaluate.py            # Оцінка точності моделі
+│   └── api.py                 # FastAPI REST-сервіс (/health, /model-info, /predict)
+├── .dockerignore              # Виключення зайвих файлів (без artifacts/, щоб модель копіювалася у runtime)
+├── .gitignore                 # Виключення data/, artifacts/, metrics/, *.docx
+├── Dockerfile                 # Розділений на цілі trainer (ENTRYPOINT) та runtime (COPY artifacts/)
+├── pyproject.toml             # Конфігурація лінтера ruff
+├── requirements-api.txt       # Залежності для інференс-сервісу
+├── requirements-train.txt     # Залежності для навчання моделі
 └── README.md
 ```
 
 ---
 
-## 2. Швидкий старт
+## 2. Локальний запуск пайплайна в Docker
 
-### 2.1. Встановлення залежностей локально (venv)
+### 2.1. Перевірка коду лінтером
 ```bash
-pip install -r requirements-train.txt
+ruff check src/ scripts/
 ```
 
-### 2.2. Навчання та оцінка моделі
+### 2.2. Навчання моделі у контейнері (`trainer`)
 ```bash
-# Навчання моделі з фіксацією seed та збереженням артефактів
-python -m src.train --classes yes no up down --epochs 5 --seed 42 --out ./artifacts
-
-# Оцінка моделі на тестовому наборі
-python -m src.evaluate --data-dir ./data --model-path ./artifacts/model.pt --labels-path ./artifacts/labels.json
+docker build --target trainer -t kws-trainer:ci .
+mkdir -p artifacts
+docker run --rm -v "$PWD/artifacts:/artifacts" kws-trainer:ci \
+  --classes yes no up down --epochs 10 --seed 42 --out /artifacts
 ```
 
-### 2.3. Локальний запуск REST API
+### 2.3. Збірка та перевірка інференс-сервісу (`runtime`)
 ```bash
-uvicorn src.api:app --host 0.0.0.0 --port 8000
-```
-- Документація Swagger UI: [http://localhost:8000/docs](http://localhost:8000/docs)
-- Healthcheck: `GET http://localhost:8000/health`
-- Інформація про модель: `GET http://localhost:8000/model-info`
-- Інференс аудіофайлу:
-  ```bash
-  curl -X POST -F "file=@samples/yes.wav" http://localhost:8000/predict
-  ```
+docker build --target runtime -t kws-api:ci .
+docker run -d --name kws -p 8000:8000 kws-api:ci
 
----
+python scripts/verify_model.py --url http://localhost:8000 \
+  --expected samples/expected.json --out metrics/verify.json
 
-## 3. Робота з Docker
+python scripts/benchmark.py --url http://localhost:8000 \
+  --n 100 --warmup 10 --out metrics/latency.json
 
-### 3.1. Збирання оптимізованого Multi-stage образу
-```bash
-docker build -t kws-api:1.0.0 .
+python scripts/make_report.py --metrics metrics/ --out metrics/report.md
 ```
 
-### 3.2. Запуск контейнера
+### 2.4. Запуск опублікованого образу з GHCR
 ```bash
-docker run -d --name kws -p 8000:8000 kws-api:1.0.0
-```
-
-### 3.3. Перевірка статусу та здоров'я
-```bash
-docker ps
-# Статус контейнера зміниться на: Up ... (healthy)
-docker logs kws
+docker pull ghcr.io/mergocode/piis_nikitov/kws-api:latest
+docker run -d --name kws-prod -p 8000:8000 ghcr.io/mergocode/piis_nikitov/kws-api:latest
+curl -f -X POST -F "file=@samples/yes.wav" http://localhost:8000/predict
 ```
 
 ---
 
-## 4. Вимірювання та порівняння (Бенчмарк)
+## 3. Архітектура CI/CD-пайплайна (`.github/workflows/ml-pipeline.yml`)
 
-Для вимірювання затримок використовується скрипт `scripts/benchmark.py`:
-```bash
-python scripts/benchmark.py --url http://localhost:8000 --file samples/yes.wav -n 100 --warmup 10
+```text
+pull_request / push / workflow_dispatch
+                 │
+                 ▼
+  lint ──► train ──► verify ──► build-push
+             │          │            │
+             ▼          ▼            ▼
+          артефакт   артефакт     образ у GHCR
+           model      report     (push у main або
+                                  push_image=true)
 ```
 
-### Зведена таблиця метрик (п. 2.8)
-
-| Середовище | Модель | Розмір моделі, КБ | Accuracy, % | Latency (сервер) mean / p95, мс | Latency (клієнт e2e) mean / p95, мс | Розмір образу / середовища, МБ | RAM, МБ | Холодний старт, с |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Локально (venv)** | AudioCNN | 154.0 КБ | 87.88% | 1.93 / 3.35 | 13.39 / 29.64 | ~1350 МБ | ~120 МБ | ~0.8 с |
-| **Docker (multi-stage)** | AudioCNN | 153.6 КБ | 80.06%* | 1.84 / 2.22 | 15.25 / 30.70 | **308 МБ** | 147 МБ | 2.29 с |
-| **Docker (single-stage)** | AudioCNN | 153.6 КБ | 80.06%* | 1.85 / 2.25 | 15.30 / 30.80 | ~3600 МБ | 149 МБ | 2.31 с |
-
-*\*Примітка: в Docker збірка проводилася з аргументом швидкого навчання `--build-arg EPOCHS=1`.*
-
-### Аналіз та висновки щодо накладних витрат:
-1. **Розмір образу:** Завдяки **multi-stage build** фінальний образ важить лише **308 МБ** проти **~3.6 ГБ** у single-stage варіанті (зменшення у **понад 11 разів**).
-2. **Серверна Latency:** Чистий час обробки аудіо та інференсу нейромережі на CPU практично ідентичний: **1.93 мс** локально проти **1.84 мс** у контейнері.
-3. **Клієнтська Latency (e2e):** Невелика різниця (~1.8 мс) зумовлена віртуалізованим мережевим стеком Docker (міст bridge / port forwarding).
-4. **Холодний старт:** Запуск контейнера потребує додаткових ~1.5 с на ініціалізацію просторів імен (namespaces), cgroups та запуск оточення Linux.
-
----
-
-## 5. CI-пайплайн (GitHub Actions)
-
-Файл `.github/workflows/ci.yml` автоматично виконує наступні етапи на кожен `push` та `pull_request`:
-1. **Lint** — перевірка якості коду за допомогою швидкого лінтера `ruff check src/`.
-2. **Build image** — багатоступенева збірка контейнера з тегом коміту (`github.sha`).
-3. **Run container** — фоновий запуск та опитування ендпоінта `/health` до отримання відповіді.
-4. **Smoke test API** — валідація ендпоінтів `/health`, `/model-info`, `/predict`.
-5. **Quality Gate** — автоматична перевірка якості: якщо точність моделі нижча за 75% (`accuracy < 75.0%`), пайплайн завершується помилкою та не допускає дефектний реліз.
-
----
-
-## 6. Відповіді на контрольні запитання
-
-1. **Чим образ відрізняється від контейнера? Що таке шар образу?**
-   - *Образ (Image)* — незмінний шаблон, знімок файлової системи та метаданих, що містить інструкції для створення середовища.
-   - *Контейнер (Container)* — запущений екземпляр образу, ізольований процес операційної системи зі своїм шаром читання-запису (read-write layer), мережею та просторами імен.
-   - *Шар образу (Layer)* — незмінний набір змін файлової системи, створений конкретною інструкцією Dockerfile (`RUN`, `COPY`, `ADD`). Шари кешуються та перевикористовуються.
-
-2. **Навіщо потрібен `.dockerignore` і як він впливає на build context?**
-   - `.dockerignore` виключає непотрібні або конфіденційні файли (`.git`, датасети, кеш `.pyc`, середовища `.venv`) з build context.
-   - Це значно зменшує час передачі контексту збірки демону Docker та запобігає роздуванню шарів образу.
-
-3. **Як порядок інструкцій у Dockerfile впливає на кешування та швидкість збирання?**
-   - Docker перевіряє кеш зверху вниз. Зміна будь-якого шару інвалідує всі наступні кроки.
-   - Рідко змінювані інструкції (встановлення системних пакетів та `requirements.txt`) виносяться вгору, а код застосунку (`COPY src/`) — якомога нижче.
-
-4. **Яку проблему розв'язує multi-stage build? Що саме потрапляє у фінальний образ?**
-   - Розділяє етап важкої збірки (завантаження датасету, компіляція, навчання моделі) та фінальний runtime.
-   - У фінальний образ переносяться лише артефакти моделі (`model.pt`, `labels.json`, `metrics.json`) та код API без важких залежностей тренування.
-
-5. **Чим відрізняються CMD і ENTRYPOINT, EXPOSE і -p?**
-   - `ENTRYPOINT` задає фіксовану виконувану команду, а `CMD` — параметри за замовчуванням, які можна перетерти при виклику `docker run`.
-   - `EXPOSE` лише документує порти контейнера, тоді як `-p` здійснює реальний прокид мережевого порту хоста в контейнер.
-
-6. **Чому для інференсу варто брати CPU-збірку PyTorch?**
-   - CUDA-пакети збільшують розмір контейнера на 3–5 ГБ. Для компактних моделей типу AudioCNN інференс на CPU є надзвичайно швидким (~2 мс), а розмір образу скорочується в рази.
-
-7. **Переваги й недоліки «запеченої» в образ моделі порівняно з моделлю на volume:**
-   - *Запечена:* гарантує 100% сумісність версій коду й моделі, автономність контейнера; але збільшує розмір образу та потребує перезбірки при оновленні моделі.
-   - *На volume:* дозволяє оновлювати ваги без перезбірки образу; але з'являється зовнішня залежність і ризик несумісності коду з новими вагами.
-
-8. **Навіщо HEALTHCHECK і як його використовують оркестратори (Docker Compose, Kubernetes)?**
-   - Дозволяє перевіряти фактичну працездатність програми (HTTP 200 на `/health`), а не просто наявність активного процесу. Оркестратори автоматично перезапускають завислі контейнери і не пускають клієнтський трафік на неготові інстанси.
-
-9. **Чому контейнер не варто запускати від root?**
-   - З міркувань безпеки: у разі втечі з контейнера (container breakout) зловмисник отримує root-доступ до хостової системи. Робота під `USER appuser` реалізує принцип найменших привілеїв.
-
-10. **Звідки береться різниця в latency між локальним запуском і контейнером? Чи вона суттєва?**
-    - Через накладні витрати віртуалізації мережі (мережевий міст, NAT, проксі Docker Desktop). Різниця складає близько 1-2 мс і не є критичною для більшості веб-сервісів.
-
-11. **Як Docker вписується в CI/CD для ML-моделей?**
-    - Забезпечує відтворюваність середовища;
-    - Дозволяє реалізувати перевірки Quality Gates (точність, затримка інференсу) перед деплоєм;
-    - Спрощує автоматичну доставку готового сервісу на staging/production.
-
+| Job | Призначення | Вхідні дані | Вихідні результати |
+| :--- | :--- | :--- | :--- |
+| `lint` | Статична перевірка стилю і синтаксису (`ruff check src/ scripts/`) | Код репозиторію | Статус перевірки |
+| `train` | Збірка образу `trainer` та навчання моделі через `docker run` зі збереженням логу | `EPOCHS`, `--seed 42` | Артефакт `model` (`model.pt`, `labels.json`, `metrics.json`, `train.log`) |
+| `verify` | Збірка `runtime`-образу з артефактів, старт контейнера, golden-sample тест, quality gate (`MIN_ACCURACY`), benchmark, звіт | Артефакт `model` | Артефакт `report` (`verify.json`, `latency.json`, `summary.json`, `service.log`, `report.md`) + Job Summary |
+| `build-push` | Авторизація в GHCR через `GITHUB_TOKEN`, тегування (`sha-<commit>`, `latest`) та публікація `runtime`-образу | Артефакт `model` | Образ `ghcr.io/mergocode/piis_nikitov/kws-api` |

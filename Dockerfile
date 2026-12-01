@@ -1,3 +1,4 @@
+# ================= Target: trainer =================
 FROM python:3.10-slim AS trainer
 WORKDIR /build
 
@@ -7,13 +8,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends libsndfile1 \
 COPY requirements-train.txt .
 RUN pip install --no-cache-dir -r requirements-train.txt
 
-ARG EPOCHS=5
-ARG SEED=42
-
 COPY src/ ./src/
-RUN python -m src.train --classes yes no up down --epochs ${EPOCHS} --seed ${SEED} \
-    --out /build/artifacts
+# Навчання запускається під час docker run, а не docker build
+ENTRYPOINT ["python", "-m", "src.train"]
+CMD ["--classes", "yes", "no", "up", "down", "--epochs", "10", \
+     "--seed", "42", "--out", "/artifacts"]
 
+# ================= Target: runtime =================
 FROM python:3.10-slim AS runtime
 WORKDIR /app
 
@@ -24,7 +25,8 @@ COPY requirements-api.txt .
 RUN pip install --no-cache-dir -r requirements-api.txt
 
 COPY src/ ./src/
-COPY --from=trainer /build/artifacts ./artifacts
+# Модель береться з каталогу artifacts/, а не з етапу trainer
+COPY artifacts/ ./artifacts/
 
 ENV MODEL_PATH=/app/artifacts/model.pt \
     PORT=8000 \
