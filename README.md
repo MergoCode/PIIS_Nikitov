@@ -1,5 +1,7 @@
 # Лабораторна робота №3: Автоматизація збірки та розгортання ML-сервісу (CI/CD у GitHub Actions)
 
+[![ml-pipeline](https://github.com/MergoCode/PIIS_Nikitov/actions/workflows/ml-pipeline.yml/badge.svg)](https://github.com/MergoCode/PIIS_Nikitov/actions/workflows/ml-pipeline.yml)
+
 **Тема:** Автоматизація збірки та розгортання ML-сервісу: CI/CD-пайплайн у GitHub Actions (навчання в Docker, артефакти, перевірка моделі, публікація образу).  
 **Мета:**
 1. Побудувати багатоетапний CI/CD-пайплайн (`lint` → `train` → `verify` → `build-push`) у GitHub Actions.
